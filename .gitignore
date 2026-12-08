@@ -1,0 +1,4 @@
+transistor-to-ghost.config.json
+*.state.json
+*.state.json.tmp
+*.log
