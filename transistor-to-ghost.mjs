@@ -349,6 +349,7 @@ function parseFeed(xml, feed = {}) {
         .filter(Boolean);
       return {
         guid: tagText(it, 'guid') || enclosure.url,
+        link: tagText(it, 'link'),
         title: tagText(it, 'title') || tagText(it, 'itunes:title'),
         pubDate: tagText(it, 'pubDate'),
         audioUrl: enclosure.url,
@@ -663,6 +664,32 @@ function validDate(s) {
   return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
 }
 
+// The Ghost slug for an episode: the last part of its <link> in the feed, so
+// https://example.com/episodes/episode-0007 gives "episode-0007". Empty when the feed
+// has no per-episode link, or when the feed sets "slugFromLink": false.
+function slugFor(ep, feed) {
+  if (feed.slugFromLink === false || !ep.link) return '';
+  let path;
+  try {
+    path = new URL(ep.link).pathname;
+  } catch {
+    return '';
+  }
+  const last = path.split('/').filter(Boolean).pop() || '';
+  return decodeURIComponent(last)
+    .toLowerCase()
+    .replace(/\.html?$/, '')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 185);
+}
+
+function warnSlug(wanted, got, title) {
+  if (wanted && got && got !== wanted) {
+    log(`  ! "${title}" got the address "${got}" instead of "${wanted}": another Ghost post already uses "${wanted}". Change or delete that post, then set this post's URL to "${wanted}" in Ghost.`);
+  }
+}
+
 // Step 1: create a draft from the show-notes HTML (Ghost converts it to editable paragraphs).
 async function createDraft(ghost, ep, feed, cfg, extras, opts = {}) {
   const post = {
@@ -679,7 +706,9 @@ async function createDraft(ghost, ep, feed, cfg, extras, opts = {}) {
   // Always explicit: otherwise Ghost applies the site's "default post access" setting,
   // which may be members-only.
   post.visibility = opts.visibility || 'public';
+  if (opts.slug) post.slug = opts.slug;
   const { posts } = await ghost('POST', 'posts/?source=html', { posts: [post] });
+  warnSlug(opts.slug, posts[0].slug, ep.title);
   return { postId: posts[0].id, featureImage: image || null };
 }
 
@@ -714,6 +743,7 @@ async function completePost(ghost, postId, ep, extras, publishAs, rec, more = {}
   // Used when an early-access post goes public.
   if (more.visibility && post.visibility !== more.visibility) update.visibility = more.visibility;
   if (more.published_at) update.published_at = more.published_at;
+  if (more.slug && post.slug !== more.slug) update.slug = more.slug;
   if (more.addTag && !(post.tags || []).some((t) => t.name.toLowerCase() === more.addTag.toLowerCase())) {
     update.tags = [...(post.tags || []).map((t) => (t.id ? { id: t.id } : { name: t.name })), { name: more.addTag }];
   }
@@ -730,12 +760,17 @@ async function completePost(ghost, postId, ep, extras, publishAs, rec, more = {}
     }
   }
 
-  if (Object.keys(update).length > 1) await ghost('PUT', `posts/${postId}/`, { posts: [update] });
+  let saved = post;
+  if (Object.keys(update).length > 1) saved = (await ghost('PUT', `posts/${postId}/`, { posts: [update] })).posts[0];
+  if (update.slug) warnSlug(update.slug, saved.slug, post.title);
   return {
     chapters: hasCode('chapters') || !!extras.chapters,
     transcript: hasCode('vtt') || !!extras.transcript,
     youtube,
     thumbnailSet: !!update.feature_image,
+    slugChanged: !!update.slug && saved.slug === update.slug,
+    oldSlug: post.slug,
+    slug: saved.slug,
     visibilityChanged: !!update.visibility,
     oldVisibility: post.visibility,
     status: update.status || post.status,
@@ -797,10 +832,12 @@ async function diagnose(cfg, feed, ep) {
     else if (!pubRec) next = 'create a new public post';
     else next = 'nothing: this episode was already in the feed when the script first ran (use --post-latest to post it as a test draft)';
   } else {
-    next =
-      pubRec.visibilitySet === undefined
-        ? `make Ghost post ${pubRec.postId} public if it isn't (it may have picked up Ghost's default post access)`
-        : `nothing new: already handled as Ghost post ${pubRec.postId}`;
+    const fixes = [];
+    if (pubRec.visibilitySet === undefined) fixes.push("make it public if it isn't (it may have picked up Ghost's default post access)");
+    if (!pubRec.slugSet && slugFor(ep, feed)) fixes.push(`set its URL to "${slugFor(ep, feed)}" to match the feed`);
+    next = fixes.length
+      ? `update Ghost post ${pubRec.postId}: ${fixes.join('; ')}`
+      : `nothing new: already handled as Ghost post ${pubRec.postId}`;
     if (waiting && waiting.postId !== pubRec.postId) {
       next += `. A separate early-access post ${waiting.postId} also exists for this episode; you can delete it in Ghost`;
     }
@@ -853,6 +890,7 @@ async function dryRun(cfg) {
       JSON.stringify(
         {
           title: ep.title,
+          ghost_slug: slugFor(ep, feed) ? `${slugFor(ep, feed)}  (from ${ep.link})` : '(none: Ghost will make one from the title)',
           published_at: validDate(ep.pubDate),
           audio: ep.audioUrl,
           feature_image: extras.thumbnail
@@ -1039,7 +1077,8 @@ async function runOnce(cfg, state, ghost) {
         // Posts made before visibility was set explicitly may have picked up Ghost's
         // members-only default; check each of those once.
         if (rec.visibilitySet === undefined) rec.needsVisibility = true;
-        if (!rec.needsVisibility && (!missing || Date.now() - rec.postedAt > waitMs)) continue;
+        const needsSlug = !!slugFor(ep, feed) && !rec.slugSet;
+        if (!rec.needsVisibility && !needsSlug && (!missing || Date.now() - rec.postedAt > waitMs)) continue;
       }
 
       try {
@@ -1069,13 +1108,14 @@ async function runOnce(cfg, state, ghost) {
             };
           } else {
             log(`New episode: "${ep.title}"`);
-            const created = await createDraft(ghost, ep, feed, cfg, extras);
+            const created = await createDraft(ghost, ep, feed, cfg, extras, { slug: slugFor(ep, feed) });
             rec = fstate.episodes[ep.guid] = {
               title: ep.title,
               postId: created.postId,
               featureImage: created.featureImage,
               postedAt: Date.now(),
               complete: false,
+              slugSet: true, // set when the post was created
             };
           }
           await saveState(cfg.statePath, state); // never create the same post twice
@@ -1088,12 +1128,15 @@ async function runOnce(cfg, state, ghost) {
             published_at: cfg.publicDate === 'public' ? validDate(ep.pubDate) : undefined,
           };
         }
+        if (!rec.slugSet && slugFor(ep, feed)) more.slug = slugFor(ep, feed);
         const publishAs = rec.complete ? null : POST_LATEST ? 'draft' : cfg.status;
         const had = { chapters: rec.chapters, transcript: rec.transcript, youtube: rec.youtube };
         const res = await completePost(ghost, rec.postId, ep, extras, publishAs, rec, more);
         if (rec.needsVisibility && res.visibilityChanged) log(`Made "${ep.title}" public (it was ${res.oldVisibility})`);
         Object.assign(rec, { complete: true, chapters: res.chapters, transcript: res.transcript, youtube: res.youtube });
         rec.visibilitySet = true;
+        if (res.slugChanged && !isNew && !rec.fromEarlyAccess) log(`Changed the address of "${ep.title}" from "${res.oldSlug}" to "${res.slug}"`);
+        rec.slugSet = true;
         delete rec.needsVisibility;
         if (res.thumbnailSet) rec.featureImage = extras.thumbnail;
         if (isNew) {
